@@ -1,0 +1,323 @@
+performance tuning scenarios
+
+Scenario 1: Missing or Bad Indexes (REVISED FOR DRAMA)
+Create the Problem:
+-- Create large table WITHOUT indexes
+CREATE TABLE employees (
+    id SERIAL,
+    name VARCHAR(100),
+    department_id INT,
+    salary DECIMAL(10,2),
+    hire_date DATE,
+    email VARCHAR(150),
+    phone VARCHAR(20),
+    employee_code VARCHAR(50)
+);
+
+-- Insert 5 million rows for dramatic effect
+INSERT INTO employees (name, department_id, salary, hire_date, email, phone, employee_code)
+SELECT 
+    'Employee_' || generate_series(1,5000000),
+    (random() * 200)::int + 1,  -- 200 departments for selectivity
+    (random() * 80000 + 30000)::decimal(10,2),
+    '2020-01-01'::date + (random() * 1000)::int,
+    'emp' || generate_series(1,5000000) || '@company.com',
+    '555-' || lpad((random() * 9999)::text, 4, '0') || '-' || lpad((random() * 9999)::text, 4, '0'),
+    'EMP' || lpad(generate_series(1,5000000)::text, 8, '0');
+
+
+
+Demonstrate the Problem:
+-- Turn on timing
+\timing on
+
+-- This will be VERY slow (looking for specific employee code)
+SELECT * FROM employees WHERE employee_code = 'EMP00012345';
+
+-- Show execution plan
+EXPLAIN ANALYZE SELECT * FROM employees WHERE employee_code = 'EMP00012345';
+
+
+Show the Fix:
+-- Create index
+CREATE INDEX idx_employees_code ON employees(employee_code);
+
+-- Now it's lightning fast
+SELECT * FROM employees WHERE employee_code = 'EMP00012345';
+
+-- Show new execution plan
+EXPLAIN ANALYZE SELECT * FROM employees WHERE employee_code = 'EMP00012345';
+
+
+
+Scenario 2: Outdated Statistics 
+Create the Problem:
+-- Create table with initial small dataset
+CREATE TABLE order_history (
+    id SERIAL PRIMARY KEY,
+    customer_id INT,
+    order_date DATE,
+    amount DECIMAL(10,2),
+    product_category VARCHAR(50),
+    status VARCHAR(20)
+);
+
+-- Insert small initial dataset (1000 rows)
+INSERT INTO order_history (customer_id, order_date, amount, product_category, status)
+SELECT 
+    (random() * 100)::int + 1,
+    '2024-01-01'::date + (random() * 30)::int,
+    (random() * 1000 + 50)::decimal(10,2),
+    'Category_' || ((random() * 5)::int + 1),
+    CASE WHEN random() < 0.8 THEN 'completed' ELSE 'pending' END
+FROM generate_series(1, 1000);
+
+-- Create index and analyze with small dataset
+CREATE INDEX idx_orders_customer ON order_history(customer_id);
+ANALYZE order_history;
+
+-- Check initial statistics
+SELECT
+    relname AS tablename,
+    COALESCE(last_analyze, last_autoanalyze) AS last_analyze_time,
+    n_live_tup AS estimated_rows
+FROM
+    pg_stat_user_tables
+WHERE
+    relname = 'order_history';
+
+
+-- Now simulate massive growth (add 2 million more rows)
+INSERT INTO order_history (customer_id, order_date, amount, product_category, status)
+SELECT 
+    (random() * 50000)::int + 1,  -- Much wider customer range
+    '2024-01-01'::date + (random() * 365)::int,
+    (random() * 5000 + 50)::decimal(10,2),
+    'Category_' || ((random() * 20)::int + 1),
+    CASE WHEN random() < 0.9 THEN 'completed' ELSE 'pending' END
+FROM generate_series(1, 2000000);
+
+-- DON'T analyze - statistics are now severely outdated
+
+
+
+Demonstrate the Problem:
+-- Show statistics are way off
+SELECT
+    relname AS tablename,
+    COALESCE(last_analyze, last_autoanalyze) AS last_analyze_time,
+    n_live_tup AS estimated_rows
+FROM
+    pg_stat_user_tables
+WHERE
+    relname = 'order_history';
+
+
+-- Show actual count
+SELECT COUNT(*) as actual_rows FROM order_history;
+
+-- Query that will use bad plan due to outdated stats
+\timing on
+SELECT * FROM order_history WHERE customer_id = 25000;
+
+-- Show bad execution plan
+EXPLAIN ANALYZE SELECT * FROM order_history WHERE customer_id = 25000;
+
+
+
+Show the Fix:
+-- Update statistics
+ANALYZE order_history;
+
+-- Same query now uses better plan
+SELECT * FROM order_history WHERE customer_id = 25000;
+
+-- Show improved execution plan
+EXPLAIN ANALYZE SELECT * FROM order_history WHERE customer_id = 25000;
+
+
+
+
+
+
+
+
+
+
+Scenario 3: Blocking and Locking - Fixed and Working
+Setup (Fast - 2 seconds):
+-- Create table for blocking demo
+CREATE TABLE account_balances (
+    account_id SERIAL PRIMARY KEY,
+    customer_name VARCHAR(100),
+    balance DECIMAL(12,2)
+);
+
+-- Insert only 1000 accounts (fast)
+INSERT INTO account_balances (customer_name, balance)
+SELECT 
+    'Customer_' || i,
+    (1000 + (i * 5))::decimal(12,2)
+FROM generate_series(1, 1000) i;
+
+
+Demonstrate the Problem:
+Terminal 1: Start blocking transaction
+\set AUTOCOMMIT off
+UPDATE account_balances SET balance = balance * 1.02 WHERE account_id BETWEEN 1 AND 500;
+-- Don't type COMMIT - leave transaction open
+
+
+
+Terminal 2: This will block
+docker exec -it postgres-demo p -U postgres -d performance_demo
+\timing on
+UPDATE account_balances SET balance = balance + 100 WHERE account_id = 250;
+-- This hangs because account_id 250 is locked by Terminal 1
+
+
+
+Terminal 3: Check blocking
+docker exec -it postgres-demo p -U postgres -d performance_demo
+SELECT 
+    blocked_locks.pid AS blocked_pid,
+    blocking_locks.pid AS blocking_pid,
+    blocked_activity.query AS blocked_statement
+FROM pg_catalog.pg_locks blocked_locks
+JOIN pg_catalog.pg_stat_activity blocked_activity ON blocked_activity.pid = blocked_locks.pid
+JOIN pg_catalog.pg_locks blocking_locks ON blocking_locks.locktype = blocked_locks.locktype
+JOIN pg_catalog.pg_stat_activity blocking_activity ON blocking_activity.pid = blocking_locks.pid
+WHERE NOT blocked_locks.granted;
+
+
+
+Show the Fix:
+Terminal 1: Release the locks
+COMMIT;
+-- Terminal 2 should complete immediately
+
+
+
+
+
+
+
+
+Scenario 4: Memory Pressure - Complete
+Setup:
+-- Create table designed to stress memory
+CREATE TABLE analytics_data (
+    id SERIAL PRIMARY KEY,
+    session_id VARCHAR(100),
+    large_text TEXT,
+    metrics_data TEXT,
+    numeric_calculations DECIMAL(20,10)
+);
+
+-- Insert memory-intensive data (takes 3-5 minutes)
+INSERT INTO analytics_data (session_id, large_text, metrics_data, numeric_calculations)
+SELECT 
+    'session_' || i,
+    repeat('Large text content that consumes significant memory during processing and sorting operations. ', 200),
+    repeat('Metrics: ' || (i % 1000)::text || ' ', 300),
+    (i * 999.9999999999)::decimal(20,10)
+FROM generate_series(1, 200000) i;
+
+
+
+Demonstrate Memory Pressure:
+-- Check current memory settings (likely too small)
+SELECT name, setting, unit FROM pg_settings 
+WHERE name IN ('shared_buffers', 'work_mem', 'effective_cache_size');
+
+-- Memory-intensive query that will stress system
+\timing on
+SELECT session_id, large_text, metrics_data 
+FROM analytics_data 
+ORDER BY large_text, metrics_data, numeric_calculations 
+LIMIT 1000;
+
+-- Check cache hit ratio (should be low = memory pressure)
+SELECT 
+    sum(heap_blks_read) as total_disk_reads,
+    sum(heap_blks_hit) as total_cache_hits,
+    CASE 
+        WHEN sum(heap_blks_hit) + sum(heap_blks_read) = 0 THEN 0
+        ELSE round(sum(heap_blks_hit) / (sum(heap_blks_hit) + sum(heap_blks_read)) * 100, 2)
+    END as cache_hit_ratio
+FROM pg_statio_user_tables;
+
+
+
+Scenario 5: I/O Bottlenecks - Complete
+Setup:
+-- Create table with very large content
+CREATE TABLE document_storage (
+    id SERIAL PRIMARY KEY,
+    document_name VARCHAR(200),
+    document_content TEXT,
+    metadata_blob TEXT,
+    created_date DATE,
+    file_size_bytes BIGINT
+);
+
+-- Insert data with massive TEXT fields (takes 8-12 minutes)
+INSERT INTO document_storage (document_name, document_content, metadata_blob, created_date, file_size_bytes)
+SELECT 
+    'Document_' || i,
+    repeat('This is massive document content that will cause significant I/O overhead when scanning through tables without proper indexing strategies in place. ', 500),
+    repeat('Extensive metadata information that adds to the I/O burden during full table scans and unoptimized query operations. ', 400),
+    '2024-01-01'::date + (i % 365),
+    (10000000 + (i % 100000000))::bigint
+FROM generate_series(1, 100000) i;
+
+
+
+Demonstrate I/O Problems:
+-- This will cause massive I/O (scanning large TEXT fields)
+\timing on
+SELECT document_name, length(document_content), file_size_bytes 
+FROM document_storage 
+WHERE document_content LIKE '%important%' 
+ORDER BY file_size_bytes DESC
+LIMIT 50;
+
+-- Show I/O statistics (lots of disk reads = I/O bottleneck)
+SELECT 
+    schemaname,
+    tablename,
+    heap_blks_read,
+    heap_blks_hit,
+    heap_blks_read + heap_blks_hit as total_blocks,
+    CASE 
+        WHEN heap_blks_hit + heap_blks_read = 0 THEN 0
+        ELSE round(heap_blks_read::numeric / (heap_blks_hit + heap_blks_read) * 100, 2)
+    END as disk_read_percentage
+FROM pg_statio_user_tables 
+WHERE tablename = 'document_storage';
+
+
+
+Show I/O Optimization:
+-- Create indexes to avoid reading large content
+CREATE INDEX idx_documents_name ON document_storage(document_name);
+CREATE INDEX idx_documents_size ON document_storage(file_size_bytes);
+
+-- Optimized query avoiding large content scan (should be much faster)
+\timing on
+SELECT document_name, file_size_bytes 
+FROM document_storage 
+WHERE document_name LIKE 'Document_15%'
+ORDER BY file_size_bytes DESC
+LIMIT 50;
+
+-- Show improved I/O stats (fewer disk reads)
+SELECT 
+    heap_blks_read,
+    heap_blks_hit,
+    CASE 
+        WHEN heap_blks_hit + heap_blks_read = 0 THEN 0
+        ELSE round(heap_blks_read::numeric / (heap_blks_hit + heap_blks_read) * 100, 2)
+    END as disk_read_percentage
+FROM pg_statio_user_tables 
+WHERE tablename = 'document_storage';
