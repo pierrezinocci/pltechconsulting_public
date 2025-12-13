@@ -1,0 +1,189 @@
+Setup (Do Once)
+# Remove existing container and start fresh
+docker stop postgres-demo && docker rm postgres-demo
+
+docker run -d --name postgres-demo \
+  -p 5432:5432 \
+  -e POSTGRES_PASSWORD=demo123 \
+  -e POSTGRES_DB=performance_demo \
+  postgres:15 \
+  -c shared_preload_libraries=pg_stat_statements \
+  -c pg_stat_statements.track=all
+
+# Wait and setup
+sleep 5
+docker exec -it postgres-demo psql -U postgres -d performance_demo -c "CREATE EXTENSION pg_stat_statements;"
+
+
+Demo Flow
+Step 1: Setup Data
+Terminal 1:
+
+docker exec -it postgres-demo psql -U postgres -d performance_demo
+
+
+CREATE SCHEMA ecommerce;
+SET search_path TO ecommerce;
+
+CREATE TABLE users (
+    user_id SERIAL PRIMARY KEY,
+    username VARCHAR(50) UNIQUE NOT NULL,
+    email VARCHAR(100) UNIQUE NOT NULL,
+    first_name VARCHAR(50),
+    last_name VARCHAR(50),
+    registration_date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    status VARCHAR(20) DEFAULT 'active',
+    country_code CHAR(2),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+INSERT INTO users (username, email, first_name, last_name, registration_date, country_code, status)
+SELECT 
+    'user_' || i,
+    'user' || i || '@email.com',
+    'FirstName' || i,
+    'LastName' || i,
+    CURRENT_TIMESTAMP - (random() * interval '365 days'),
+    CASE (i % 10)
+        WHEN 0 THEN 'US' WHEN 1 THEN 'CA' WHEN 2 THEN 'UK' WHEN 3 THEN 'DE' WHEN 4 THEN 'FR'
+        WHEN 5 THEN 'JP' WHEN 6 THEN 'AU' WHEN 7 THEN 'BR' WHEN 8 THEN 'IN' ELSE 'MX'
+    END,
+    CASE WHEN random() < 0.95 THEN 'active' ELSE 'inactive' END
+FROM generate_series(1, 100000) i;
+
+CREATE TABLE user_activity_log (
+    log_id SERIAL PRIMARY KEY,
+    user_id INTEGER,
+    activity_type VARCHAR(50),
+    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+INSERT INTO user_activity_log (user_id, activity_type)
+SELECT 
+    (random() * 100000 + 1)::INTEGER,
+    CASE (random() * 6)::INTEGER
+        WHEN 0 THEN 'login' WHEN 1 THEN 'logout' WHEN 2 THEN 'view_product'
+        WHEN 3 THEN 'add_to_cart' WHEN 4 THEN 'purchase' ELSE 'search'
+    END
+FROM generate_series(1, 2000000) i;
+
+
+
+Step 2: Start Slow Query
+Terminal 1:
+
+\timing on
+SELECT COUNT(*) 
+FROM users u1, users u2 
+WHERE u1.country_code = u2.country_code 
+  AND u1.user_id < u2.user_id;
+
+
+Step 3: Monitor Real-Time (While Query Runs)
+Terminal 2:
+
+docker exec -it postgres-demo psql -U postgres -d performance_demo
+
+
+SELECT 
+    pid,
+    usename,
+    state,
+    now() - query_start as duration,
+    wait_event_type,
+    wait_event,
+    left(query, 80) as query_snippet
+FROM pg_stat_activity 
+WHERE state = 'active'
+  AND pid != pg_backend_pid();
+
+
+Step 4: Check Performance Stats
+Terminal 3:
+
+docker exec -it postgres-demo psql -U postgres -d performance_demo
+
+
+SELECT 
+    query,
+    calls,
+    mean_exec_time,
+    total_exec_time
+FROM pg_stat_statements 
+ORDER BY mean_exec_time DESC 
+LIMIT 5;
+
+
+Step 5: Kill Slow Query
+Terminal 2:
+
+SELECT pg_terminate_backend(12345); -- Use actual PID from step 3
+
+
+Step 6: Check Missing Indexes
+Terminal 3:
+
+SET search_path TO ecommerce;
+SELECT 
+    schemaname,
+    relname as tablename,
+    seq_scan,
+    seq_tup_read,
+    idx_scan
+FROM pg_stat_user_tables 
+WHERE schemaname = 'ecommerce'
+ORDER BY seq_tup_read DESC;
+
+
+Step 7: Add Indexes
+Terminal 3:
+
+CREATE INDEX idx_users_country ON users(country_code);
+ANALYZE users;
+
+
+Step 8: Test Faster Query
+Terminal 1:
+
+SELECT u.country_code, COUNT(*) 
+FROM users u 
+WHERE u.country_code = 'US'
+GROUP BY u.country_code;
+
+
+Step 9: Start Another Slow Query
+Terminal 1:
+
+SELECT u.username, 
+       (SELECT COUNT(*) FROM user_activity_log l 
+        WHERE l.user_id = u.user_id 
+          AND l.created_at >= CURRENT_DATE - INTERVAL '30 days') as activity_count
+FROM users u 
+WHERE u.country_code = 'US' 
+ORDER BY activity_count DESC;
+
+
+Step 10: Monitor Again
+Terminal 2:
+
+SELECT 
+    pid,
+    now() - query_start as duration,
+    left(query, 100) as query_snippet
+FROM pg_stat_activity 
+WHERE state = 'active'
+  AND pid != pg_backend_pid();
+
+
+Step 11: Fix with Better Index
+Terminal 3:
+
+CREATE INDEX idx_activity_log_user_created ON user_activity_log(user_id, created_at);
+ANALYZE user_activity_log;
+
+
+Step 12: Test Fixed Query
+Terminal 1:
+
+-- Re-run the same query from Step 9 - now it's fast!
+
